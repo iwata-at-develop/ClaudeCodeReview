@@ -1,0 +1,90 @@
+
+name: Claude (mention-driven review, Sonnet 4.x)
+
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+  actions: read
+
+jobs:
+  claude:
+    # コメント本文に @claude が含まれる時だけ実行
+    if: >
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' &&
+       contains(github.event.comment.body, '@claude'))
+    runs-on: ubuntu-latest
+    steps:
+      # PRソースをイベント別に分けて安全に取得する
+      - name: Checkout PR (from issue_comment)
+        if: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request }}
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+          fetch-depth: 0
+
+      - name: Checkout PR (from review_comment)
+        if: ${{ github.event_name == 'pull_request_review_comment' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Claude review (inline via GitHub Reviews API)
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          trigger_phrase: "@claude"
+          use_sticky_comment: true  # ← フォールバック用に true
+          additional_permissions: |
+            mcp__github__get_repository
+            mcp__github__get_pull_request
+            mcp__github__get_pull_request_diff
+            mcp__github__get_pull_request_files
+            mcp__github__create_pending_pull_request_review
+            mcp__github__add_comment_to_pending_review
+            mcp__github__submit_pending_pull_request_review
+            mcp__github__delete_pending_pull_request_review
+            mcp__github_comment__update_claude_comment
+
+          prompt: |
+            次の定数をそのまま使ってレビューしてください（置換禁止・推測禁止）:
+              - OWNER = "${{ github.repository_owner }}"
+              - REPO  = "${{ github.event.repository.name }}"
+              - PR_NUMBER = ${{ github.event.pull_request.number != null && github.event.pull_request.number || github.event.issue.number }}
+            手順（Bash/gh/Web検索は使わない）:
+            1) mcp__github__get_repository(OWNER, REPO)
+            2) mcp__github__get_pull_request(OWNER, REPO, PR_NUMBER)
+            3) 保留中レビューを作成:
+               mcp__github__create_pending_pull_request_review(OWNER, REPO, PR_NUMBER)
+               もし "User can only have one pending review" の場合は、既存の保留中レビューを再利用し、以下へ進む
+               （必要なら mcp__github__delete_pending_pull_request_review を用いてクリーンアップ後に再作成）
+            4) 差分とファイル一覧を取得:
+               mcp__github__get_pull_request_diff(OWNER, REPO, PR_NUMBER)
+               mcp__github__get_pull_request_files(OWNER, REPO, PR_NUMBER)
+            5) CLAUDE.mdのガイドとGoの a/b/c チェックに従い、必要なだけ
+               mcp__github__add_comment_to_pending_review(...) で**インライン**コメントを追加
+               - 差分外の行へはコメントしない（必要ならファイル単位の指摘に切替）
+            6) **必ず提出する**:
+               mcp__github__submit_pending_pull_request_review(OWNER, REPO, PR_NUMBER,{ "event": "COMMENT","body": "### 総評 ...（主要指摘・Go a/b/c結果・良かった点を簡潔に）" })
+               もし提出が失敗した場合は直ちに:
+                 - mcp__github__delete_pending_pull_request_review(OWNER, REPO, PR_NUMBER)
+                 - mcp__github__create_pending_pull_request_review(OWNER, REPO, PR_NUMBER)
+                 - 再度インラインを1件だけ追加して（疎通確認）、もう一度 submit を実行。
+                          
+          claude_args: |
+            --model sonnet
+            --max-turns 20
+            --allowed-tools "mcp__github__get_repository,mcp__github__get_pull_request,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_files,mcp__github__create_pending_pull_request_review,mcp__github__add_comment_to_pending_review,mcp__github__submit_pending_pull_request_review,mcp__github__delete_pending_pull_request_review,mcp__github_comment__update_claude_comment"
+            --system-prompt "このリポジトリでは CLAUDE.md のガイドラインに厳密に従い、レビュー提出タイプは必ず COMMENT。日本語で具体的に。"
